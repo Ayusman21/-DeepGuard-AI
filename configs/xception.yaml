@@ -1,0 +1,32 @@
+# XceptionNet Baseline Configuration Override
+# Compose with configs/default.yaml (and optionally configs/colab_drive.yaml on Colab).
+
+paths:
+  checkpoint_dir: experiments/checkpoints/xception
+  results_dir: experiments/results/xception
+  logs_dir: experiments/logs/xception
+
+model:
+  architecture: xception
+  backbone_name: xception41
+  pretrained: true
+  num_classes: 2
+  dropout: 0.3
+  freeze_backbone: false
+
+training:
+  epochs: 15
+  batch_size: 32
+  eval_batch_size: 64
+  learning_rate: 0.0002
+  min_lr: 0.000001
+  weight_decay: 0.0001
+  optimizer: adamw
+  scheduler: cosine
+  grad_clip_norm: 1.0
+  label_smoothing: 0.0
+  freeze_backbone_epochs: 0
+  early_stopping_patience: 4
+  early_stopping_min_delta: 0.0005
+  monitor_metric: val_roc_auc
+  monitor_mode: max

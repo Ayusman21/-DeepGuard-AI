@@ -1,0 +1,25 @@
+# Google Colab + Google Drive Override Configuration
+# Mount Google Drive to /content/drive before running training/evaluation scripts.
+
+paths:
+  raw_dir: /content/deepguard_data/raw
+  dataset_dir: /content/deepguard_data/raw/deepfake-and-real-images
+  colab_dataset_dir: /content/deepguard_data/raw/deepfake-and-real-images
+  processed_dir: /content/deepguard_data/processed
+  manifest_path: /content/drive/MyDrive/DeepGuard-AI/manifests/manifest.csv
+  manifest_summary_path: /content/drive/MyDrive/DeepGuard-AI/manifests/manifest_summary.json
+  exploration_report_path: /content/drive/MyDrive/DeepGuard-AI/results/dataset_exploration.json
+  checkpoint_dir: /content/drive/MyDrive/DeepGuard-AI/checkpoints
+  results_dir: /content/drive/MyDrive/DeepGuard-AI/results
+  logs_dir: /content/drive/MyDrive/DeepGuard-AI/logs
+  resume_from: null
+
+compute:
+  device: cuda
+  amp: true
+  num_workers: 2
+  pin_memory: true
+
+training:
+  batch_size: 32
+  eval_batch_size: 64

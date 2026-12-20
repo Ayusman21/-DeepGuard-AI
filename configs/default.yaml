@@ -1,0 +1,101 @@
+# DeepGuard-AI Default Configuration
+# Supports local Windows CPU/GPU development and Google Colab GPU execution via overrides.
+
+project:
+  name: DeepGuard-AI
+  seed: 42
+  deterministic: false
+
+paths:
+  raw_dir: datasets/raw
+  dataset_dir: datasets/raw/deepfake-and-real-images
+  colab_dataset_dir: /content/deepguard_data/raw/deepfake-and-real-images
+  processed_dir: datasets/processed
+  manifest_path: datasets/processed/manifest.csv
+  manifest_summary_path: datasets/processed/manifest_summary.json
+  exploration_report_path: experiments/results/dataset_exploration.json
+  checkpoint_dir: experiments/checkpoints
+  results_dir: experiments/results
+  logs_dir: experiments/logs
+  resume_from: null
+
+compute:
+  device: auto           # auto | cpu | cuda
+  amp: true              # automatically disabled when device is cpu
+  num_workers: 2
+  pin_memory: true       # automatically disabled when device is cpu
+
+data:
+  kaggle_dataset: manjilkarki/deepfake-and-real-images
+  dataset_name: deepfake-and-real-images
+  image_size: 224
+  channels: 3
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+  split_dirs:
+    train: Train
+    val: Validation
+    test: Test
+  class_mapping:
+    real: 0
+    fake: 1
+  scan_corrupted: true
+  check_exact_duplicates: true
+  deduplicate_across_splits: true
+  respect_existing_splits: true
+  val_ratio: 0.15
+  test_ratio: 0.15
+  group_id_regex: null   # e.g. "^(?P<group_id>.+)_frame_\\d+$"
+
+preprocessing:
+  frame_interval: 10
+  max_frames: 30
+  face_detector: auto    # auto | mtcnn | yunet | full_image
+  yunet_model_path: null
+  crop_mode: detect_or_full  # detect_crop | detect_or_full | full_image
+  face_margin: 0.25
+  min_face_size: 40
+  mtcnn_thresholds: [0.6, 0.7, 0.7]
+
+augmentation:
+  # Conservative spatial augmentations preserving frequency-domain forensic evidence.
+  # Destructive transforms (JPEG re-compression, Gaussian blur) are disabled during standard training.
+  horizontal_flip_prob: 0.5
+  brightness_limit: 0.08
+  contrast_limit: 0.08
+  brightness_contrast_prob: 0.25
+  jpeg_compression_prob: 0.0
+  jpeg_quality_range: [75, 100]
+  gaussian_blur_prob: 0.0
+
+model:
+  architecture: xception       # xception | xception41 | efficientnet_b0 | fft_cnn | dct_cnn | hybrid_fusion
+  backbone_name: xception41    # xception41 uses verified HuggingFace safetensors weights
+  pretrained: true
+  num_classes: 2
+  dropout: 0.3
+  freeze_backbone: false
+  spatial_backbone: efficientnet_b0
+  frequency_mode: both         # fft | dct | both
+  fusion_mode: concat          # concat | attention
+  embedding_dim: 256
+
+training:
+  epochs: 15
+  batch_size: 32
+  eval_batch_size: 32
+  drop_last: false
+  grad_accum_steps: 1
+  learning_rate: 0.0002
+  min_lr: 0.000001
+  weight_decay: 0.0001
+  optimizer: adamw             # adamw | adam | sgd
+  scheduler: cosine            # cosine | plateau | step | none
+  grad_clip_norm: 1.0
+  label_smoothing: 0.0
+  freeze_backbone_epochs: 0
+  early_stopping_patience: 4
+  early_stopping_min_delta: 0.0005
+  monitor_metric: val_roc_auc
+  monitor_mode: max
+  save_best_only: false

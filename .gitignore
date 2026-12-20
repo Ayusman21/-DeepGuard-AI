@@ -15,5 +15,25 @@ datasets/processed/
 *.onnx
 
 experiments/results/
+experiments/checkpoints/
+experiments/logs/
 runs/
 wandb/
+
+# Credentials & local secrets
+kaggle.json
+.kaggle/
+*.pem
+*.key
+
+# Additional model weight formats
+*.ckpt
+*.safetensors
+
+# Logs & temporary test artifacts
+*.log
+.pytest_cache/
+
+# Frontend dependencies & build artifacts
+app/frontend/node_modules/
+app/frontend/dist/
