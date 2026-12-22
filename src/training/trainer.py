@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
 import time
 from dataclasses import dataclass
@@ -174,11 +175,16 @@ def _capture_rng_states() -> dict[str, Any]:
     states: dict[str, Any] = {
         "python": random.getstate(),
         "numpy": np.random.get_state(),
-        "torch_cpu": torch.get_rng_state(),
+        "torch_cpu": torch.get_rng_state().detach().cpu(),
     }
     if torch.cuda.is_available():
-        states["torch_cuda"] = torch.cuda.get_rng_state_all()
+        states["torch_cuda"] = [s.detach().cpu() for s in torch.cuda.get_rng_state_all()]
     return states
+
+
+def _to_cpu_uint8_tensor(tensor_like: Any) -> torch.Tensor:
+    tensor = torch.as_tensor(tensor_like) if not isinstance(tensor_like, torch.Tensor) else tensor_like
+    return tensor.detach().to(device="cpu", dtype=torch.uint8)
 
 
 def _restore_rng_states(states: Mapping[str, Any] | None) -> None:
@@ -189,9 +195,82 @@ def _restore_rng_states(states: Mapping[str, Any] | None) -> None:
     if "numpy" in states:
         np.random.set_state(states["numpy"])
     if "torch_cpu" in states:
-        torch.set_rng_state(states["torch_cpu"])
+        torch.set_rng_state(_to_cpu_uint8_tensor(states["torch_cpu"]))
     if "torch_cuda" in states and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(states["torch_cuda"])
+        cuda_states = states["torch_cuda"]
+        if isinstance(cuda_states, (list, tuple)) and len(cuda_states) > 0:
+            cpu_cuda_states = [_to_cpu_uint8_tensor(s) for s in cuda_states]
+            if len(cpu_cuda_states) == torch.cuda.device_count():
+                torch.cuda.set_rng_state_all(cpu_cuda_states)
+            else:
+                torch.cuda.set_rng_state(cpu_cuda_states[0])
+
+
+def _align_optimizer_state_devices(optimizer: Optimizer, device: torch.device) -> None:
+    """Move optimizer state tensors to match parameter devices after CPU checkpoint loading."""
+    for state in optimizer.state.values():
+        if not isinstance(state, dict):
+            continue
+        for key, value in list(state.items()):
+            if isinstance(value, torch.Tensor):
+                # Keep scalar 'step' on CPU unless CUDA device is active and capturable is enabled
+                if key == "step" and device.type == "cpu":
+                    state[key] = value.cpu()
+                elif key != "step":
+                    state[key] = value.to(device)
+
+
+def load_trusted_checkpoint(
+    checkpoint_path: str | Path,
+    map_location: str | torch.device = "cpu",
+) -> dict[str, Any]:
+    """Load a trusted DeepGuard-AI training checkpoint safely across CPU/CUDA devices.
+
+    Training resume checkpoints (``last.pth`` / ``best.pth``) store optimizer states,
+    scheduler states, config metadata, and NumPy RNG states alongside ``model_state_dict``,
+    requiring ``weights_only=False`` for trusted local or Google Drive checkpoints.
+    Always loads onto CPU by default first so RNG byte tensors and cross-device mappings
+    remain valid across CPU and GPU sessions.
+    """
+    ckpt_path = Path(checkpoint_path)
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"Checkpoint file not found: {ckpt_path}")
+
+    checkpoint = torch.load(ckpt_path, map_location=map_location, weights_only=False)
+    if not isinstance(checkpoint, Mapping) or "model_state_dict" not in checkpoint:
+        raise ValueError(
+            f"Invalid DeepGuard-AI checkpoint format in '{ckpt_path}': missing 'model_state_dict'."
+        )
+    return dict(checkpoint)
+
+
+def load_model_weights_safe(
+    model: nn.Module,
+    weights_path: str | Path,
+    device: str | torch.device = "cpu",
+) -> None:
+    """Load model weights for inference/evaluation, preferring ``weights_only=True`` first."""
+    path = Path(weights_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Weights file not found: {path}")
+
+    target_device = torch.device(device)
+    if path.suffix.lower() == ".safetensors":
+        import safetensors.torch
+
+        state_dict = safetensors.torch.load_file(str(path), device="cpu")
+        model.load_state_dict(state_dict)
+        model.to(target_device)
+        return
+
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception:
+        payload = load_trusted_checkpoint(path, map_location="cpu")
+
+    state_dict = payload["model_state_dict"] if isinstance(payload, Mapping) and "model_state_dict" in payload else payload
+    model.load_state_dict(state_dict)
+    model.to(target_device)
 
 
 class Trainer:
@@ -372,9 +451,10 @@ class Trainer:
         return metrics, y_true, y_prob
 
     def save_checkpoint(self, path: str | Path, epoch: int) -> Path:
-        """Save full training state for checkpointing and Colab session recovery."""
+        """Atomically save full training state for checkpointing and Colab session recovery."""
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_target = target.with_name(f"{target.name}.tmp")
         payload = {
             "epoch": int(epoch),
             "model_state_dict": self.model.state_dict(),
@@ -387,30 +467,43 @@ class Trainer:
             "config": self.config,
             "rng_states": _capture_rng_states(),
         }
-        torch.save(payload, target)
+        try:
+            torch.save(payload, tmp_target)
+            os.replace(tmp_target, target)
+        except Exception:
+            if tmp_target.exists():
+                tmp_target.unlink()
+            raise
         return target
 
     def load_checkpoint(self, checkpoint_path: str | Path) -> int:
-        """Restore training state from a trusted checkpoint file and return next epoch index."""
-        ckpt_path = Path(checkpoint_path)
-        if not ckpt_path.exists():
-            raise FileNotFoundError(f"Checkpoint file not found: {ckpt_path}")
-
-        checkpoint = torch.load(ckpt_path, map_location=self.device, weights_only=False)
+        """Restore training state from a trusted checkpoint across CPU/CUDA and return next epoch."""
+        checkpoint = load_trusted_checkpoint(checkpoint_path, map_location="cpu")
         self.model.load_state_dict(checkpoint["model_state_dict"])
-        if "optimizer_state_dict" in checkpoint:
+        self.model.to(self.device)
+
+        if "optimizer_state_dict" in checkpoint and checkpoint["optimizer_state_dict"] is not None:
             self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+            _align_optimizer_state_devices(self.optimizer, self.device)
         if self.scheduler is not None and checkpoint.get("scheduler_state_dict") is not None:
             self.scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
-        if self.use_amp and checkpoint.get("scaler_state_dict") is not None:
-            self.scaler.load_state_dict(checkpoint["scaler_state_dict"])
-        if "early_stopping_state" in checkpoint:
+
+        scaler_state = checkpoint.get("scaler_state_dict")
+        if self.use_amp and isinstance(scaler_state, Mapping) and len(scaler_state) > 0:
+            self.scaler.load_state_dict(dict(scaler_state))
+
+        if "early_stopping_state" in checkpoint and checkpoint["early_stopping_state"] is not None:
             self.early_stopping.load_state_dict(checkpoint["early_stopping_state"])
         self.history = list(checkpoint.get("history", []))
         _restore_rng_states(checkpoint.get("rng_states"))
 
         completed_epoch = int(checkpoint["epoch"])
-        self.logger.info("Resumed training checkpoint '%s' from epoch %d.", ckpt_path, completed_epoch)
+        self.logger.info(
+            "Resumed training checkpoint '%s' from epoch %d on %s.",
+            checkpoint_path,
+            completed_epoch,
+            self.device,
+        )
         return completed_epoch + 1
 
     def _select_monitor_value(self, epoch_record: Mapping[str, Any]) -> float | None:
@@ -449,7 +542,7 @@ class Trainer:
         best_path = self.checkpoint_dir / "best.pth"
         last_path = self.checkpoint_dir / "last.pth"
         has_best = best_path.exists()
-        stopped_early = False
+        stopped_early = bool(self.early_stopping.should_stop)
 
         self.logger.info(
             "Starting training on %s (AMP=%s) | epochs=%d (starting at %d) | monitor=%s (%s)",
@@ -461,7 +554,14 @@ class Trainer:
             self.monitor_mode,
         )
 
+        if stopped_early:
+            self.logger.info(
+                "Resumed checkpoint already triggered early stopping; skipping further training epochs."
+            )
+
         for epoch in range(start_epoch, self.epochs + 1):
+            if stopped_early:
+                break
             t0 = time.perf_counter()
             train_metrics = self.train_one_epoch(train_loader, epoch=epoch)
             val_metrics, _, _ = self.evaluate(val_loader)
@@ -528,8 +628,9 @@ class Trainer:
         test_metrics: dict[str, Any] | None = None
         if test_loader is not None:
             if has_best and best_path.exists():
-                ckpt = torch.load(best_path, map_location=self.device, weights_only=False)
+                ckpt = load_trusted_checkpoint(best_path, map_location="cpu")
                 self.model.load_state_dict(ckpt["model_state_dict"])
+                self.model.to(self.device)
                 self.logger.info("Loaded best checkpoint '%s' for test evaluation.", best_path)
 
             test_metrics, y_true_test, y_prob_test = self.evaluate(test_loader, measure_latency=True)

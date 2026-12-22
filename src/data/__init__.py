@@ -6,7 +6,10 @@ from src.data.dataset import (
     IDX_TO_CLASS,
     DeepfakeImageDataset,
     SampleRecord,
+    load_split_manifest,
+    load_split_manifests,
     locate_dataset_root,
+    save_split_manifest,
     scan_dataset_splits,
     verify_split_directories,
 )
@@ -35,7 +38,10 @@ __all__ = [
     "get_eval_transforms",
     "get_train_transforms",
     "get_transforms",
+    "load_split_manifest",
+    "load_split_manifests",
     "locate_dataset_root",
+    "save_split_manifest",
     "scan_dataset_splits",
     "verify_split_directories",
 ]

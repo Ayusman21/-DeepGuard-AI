@@ -16,8 +16,13 @@ from src.evaluation.metrics import (
     logits_to_probabilities,
 )
 from src.models import XceptionDeepfakeClassifier, build_model
-from src.training.train import load_layered_config, run_training
-from src.training.trainer import EarlyStopping, Trainer
+from src.training.train import evaluate_saved_checkpoint, load_layered_config, run_training
+from src.training.trainer import (
+    EarlyStopping,
+    Trainer,
+    load_model_weights_safe,
+    load_trusted_checkpoint,
+)
 from src.utils.config import load_config
 
 
@@ -212,3 +217,215 @@ def test_xception_notebook_is_valid_nbformat() -> None:
     data = json.loads(nb_path.read_text(encoding="utf-8"))
     assert data["nbformat"] == 4
     assert len(data["cells"]) >= 5
+
+
+def test_xception_regularized_config_preserves_baseline_and_sets_params() -> None:
+    baseline_cfg = load_layered_config("configs/default.yaml", override_configs=["configs/xception.yaml"])
+    assert baseline_cfg["model"]["dropout"] == pytest.approx(0.3)
+    assert baseline_cfg["training"]["learning_rate"] == pytest.approx(0.0002)
+    assert baseline_cfg["training"]["epochs"] == 15
+    assert baseline_cfg["data"]["image_size"] == 224
+
+    reg_cfg = load_layered_config(
+        "configs/default.yaml",
+        override_configs=["configs/colab_drive.yaml", "configs/xception_regularized.yaml"],
+    )
+    assert reg_cfg["project"]["seed"] == 42
+    assert reg_cfg["model"]["backbone_name"] == "xception41"
+    assert reg_cfg["model"]["dropout"] == pytest.approx(0.4)
+    assert reg_cfg["training"]["learning_rate"] == pytest.approx(0.00002)
+    assert reg_cfg["training"]["weight_decay"] == pytest.approx(0.0005)
+    assert reg_cfg["training"]["epochs"] == 6
+    assert reg_cfg["training"]["batch_size"] == 16
+    assert reg_cfg["training"]["eval_batch_size"] == 32
+    assert reg_cfg["training"]["grad_accum_steps"] == 2
+    assert reg_cfg["training"]["early_stopping_patience"] == 2
+    assert reg_cfg["training"]["early_stopping_min_delta"] == pytest.approx(0.001)
+    assert reg_cfg["training"]["monitor_metric"] == "val_loss"
+    assert reg_cfg["training"]["monitor_mode"] == "min"
+    assert reg_cfg["data"]["image_size"] == 299
+    assert reg_cfg["data"]["mean"] == [0.5, 0.5, 0.5]
+    assert reg_cfg["data"]["std"] == [0.5, 0.5, 0.5]
+    assert reg_cfg["data"]["reuse_manifest"] is True
+    assert reg_cfg["augmentation"] == baseline_cfg["augmentation"]
+    assert "xception_regularized" in reg_cfg["paths"]["checkpoint_dir"]
+
+
+def test_requirements_colab_is_portable() -> None:
+    req_path = Path("requirements-colab.txt")
+    assert req_path.is_file()
+    lines = [
+        line.strip().lower()
+        for line in req_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    joined = "\n".join(lines)
+    for forbidden in ("pywinpty", "send2trash", "torch==", "torchvision==", "torchaudio==", "nvidia-"):
+        assert forbidden not in joined
+    for required in ("timm", "albumentations", "grad-cam", "kagglehub", "safetensors", "pyyaml"):
+        assert required in joined
+
+
+def test_trusted_checkpoint_recovery_cross_device_and_safe_weights(tmp_path) -> None:
+    cfg = load_layered_config(
+        "configs/default.yaml",
+        override_configs=["configs/xception_regularized.yaml"],
+        cli_overrides=[
+            f"paths.checkpoint_dir={(tmp_path / 'ckpts').as_posix()}",
+            f"paths.results_dir={(tmp_path / 'res').as_posix()}",
+            f"paths.logs_dir={(tmp_path / 'logs').as_posix()}",
+            "compute.device=cpu",
+            "compute.amp=false",
+            "model.pretrained=false",
+            "training.epochs=2",
+        ],
+    )
+    model = build_model(cfg)
+    trainer = Trainer(model=model, config=cfg)
+
+    x = torch.randn(4, 3, 299, 299)
+    y = torch.tensor([0, 1, 0, 1], dtype=torch.long)
+    loader = torch.utils.data.DataLoader(torch.utils.data.TensorDataset(x, y), batch_size=2)
+    trainer.train_one_epoch(loader, epoch=1)
+    trainer.early_stopping.step(0.5)
+
+    ckpt_path = trainer.save_checkpoint(tmp_path / "ckpts" / "last.pth", epoch=1)
+    loaded = load_trusted_checkpoint(ckpt_path, map_location="cpu")
+    assert loaded["epoch"] == 1
+    assert isinstance(loaded["rng_states"]["torch_cpu"], torch.Tensor)
+
+    # Simulate loading onto a fresh trainer with empty scaler dict/simulated extra CUDA RNG state
+    loaded["scaler_state_dict"] = {}
+    loaded["rng_states"]["torch_cuda"] = [torch.get_rng_state().clone()]
+    torch.save(loaded, ckpt_path)
+
+    resumed_trainer = Trainer(model=build_model(cfg), config=cfg)
+    next_epoch = resumed_trainer.load_checkpoint(ckpt_path)
+    assert next_epoch == 2
+
+    # Verify load_model_weights_safe on both full checkpoint and weights_only state_dict
+    fresh_model = build_model(cfg)
+    load_model_weights_safe(fresh_model, ckpt_path, device="cpu")
+    weights_only_path = tmp_path / "weights_only.pt"
+    torch.save(fresh_model.state_dict(), weights_only_path)
+    load_model_weights_safe(build_model(cfg), weights_only_path, device="cpu")
+
+    # Verify corrupt checkpoint fails explicitly
+    bad_ckpt = tmp_path / "bad.pth"
+    torch.save({"unexpected": 123}, bad_ckpt)
+    with pytest.raises(ValueError, match="model_state_dict"):
+        load_trusted_checkpoint(bad_ckpt)
+
+
+def test_regularized_run_training_saves_and_reuses_manifest_on_cpu(tmp_path) -> None:
+    ds_root = tmp_path / "synth_299"
+    for split, n_per_class in (("Train", 4), ("Validation", 2), ("Test", 2)):
+        for i in range(n_per_class):
+            _save_synthetic_rgb(ds_root / split / "Real" / f"r_{split}_{i}.png", value=20 + i + len(split), size=(256, 256))
+            _save_synthetic_rgb(ds_root / split / "Fake" / f"f_{split}_{i}.png", value=120 + i + len(split), size=(256, 256))
+
+    manifest_path = tmp_path / "manifests" / "manifest.csv"
+    summary_path = tmp_path / "manifests" / "manifest_summary.json"
+    ckpt_dir = tmp_path / "ckpts"
+    res_dir = tmp_path / "res"
+    log_dir = tmp_path / "logs"
+
+    cfg = load_layered_config(
+        "configs/default.yaml",
+        override_configs=["configs/xception_regularized.yaml"],
+        cli_overrides=[
+            f"paths.dataset_dir={ds_root.as_posix()}",
+            f"paths.manifest_path={manifest_path.as_posix()}",
+            f"paths.manifest_summary_path={summary_path.as_posix()}",
+            f"paths.checkpoint_dir={ckpt_dir.as_posix()}",
+            f"paths.results_dir={res_dir.as_posix()}",
+            f"paths.logs_dir={log_dir.as_posix()}",
+            "compute.device=cpu",
+            "compute.amp=false",
+            "compute.num_workers=0",
+            "model.pretrained=false",
+            "training.epochs=1",
+            "training.batch_size=2",
+            "training.eval_batch_size=2",
+        ],
+    )
+    out = run_training(cfg, run_test=True)
+    assert out["epochs_completed"] == 1
+    assert manifest_path.is_file()
+    assert (ckpt_dir / "best.pth").is_file()
+    assert (ckpt_dir / "last.pth").is_file()
+    assert (res_dir / "test_metrics.json").is_file()
+
+
+def test_separate_training_and_final_heldout_test_evaluation(tmp_path) -> None:
+    ds_root = _create_synthetic_dataset(tmp_path / "synth_sep")
+    manifests_dir = tmp_path / "drive_manifests"
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+    (manifests_dir / "train_20k.csv").write_text(
+        "\n".join(
+            ["filepath,label"]
+            + [f"Train/Real/r_Train_{i}.png,0" for i in range(4)]
+            + [f"Train/Fake/f_Train_{i}.png,1" for i in range(4)]
+        ),
+        encoding="utf-8",
+    )
+    (manifests_dir / "val_4k.csv").write_text(
+        "\n".join(
+            ["filepath,label"]
+            + [f"Validation/Real/r_Validation_{i}.png,0" for i in range(2)]
+            + [f"Validation/Fake/f_Validation_{i}.png,1" for i in range(2)]
+        ),
+        encoding="utf-8",
+    )
+    (manifests_dir / "test_full.csv").write_text(
+        "\n".join(
+            ["filepath,label"]
+            + [f"Test/Real/r_Test_{i}.png,0" for i in range(2)]
+            + [f"Test/Fake/f_Test_{i}.png,1" for i in range(2)]
+        ),
+        encoding="utf-8",
+    )
+
+    ckpt_dir = tmp_path / "ckpts_reg"
+    res_dir = tmp_path / "res_reg"
+    log_dir = tmp_path / "logs_reg"
+
+    cfg = load_layered_config(
+        "configs/default.yaml",
+        override_configs=["configs/colab_drive.yaml", "configs/xception_regularized.yaml"],
+        cli_overrides=[
+            f"paths.dataset_dir={ds_root.as_posix()}",
+            f"paths.split_manifests.train={(manifests_dir / 'train_20k.csv').as_posix()}",
+            f"paths.split_manifests.val={(manifests_dir / 'val_4k.csv').as_posix()}",
+            f"paths.split_manifests.test={(manifests_dir / 'test_full.csv').as_posix()}",
+            f"paths.checkpoint_dir={ckpt_dir.as_posix()}",
+            f"paths.results_dir={res_dir.as_posix()}",
+            f"paths.logs_dir={log_dir.as_posix()}",
+            "data.require_manifest=true",
+            "data.expected_split_counts={train: 8, val: 4, test: 4}",
+            "compute.device=cpu",
+            "compute.amp=false",
+            "compute.num_workers=0",
+            "model.pretrained=false",
+            "training.epochs=1",
+            "training.batch_size=4",
+            "training.eval_batch_size=4",
+        ],
+    )
+
+    train_summary = run_training(cfg, run_test=False, require_manifest=True)
+    assert train_summary["test_metrics"] is None
+    assert not (res_dir / "test_metrics.json").exists()
+    assert (ckpt_dir / "best.pth").is_file()
+
+    # Final held-out evaluation runs separately using best.pth
+    test_metrics = evaluate_saved_checkpoint(
+        config=cfg,
+        checkpoint_path=ckpt_dir / "best.pth",
+        require_manifest=True,
+        split="test",
+    )
+    assert test_metrics["num_samples"] == 4
+    assert (res_dir / "test_metrics.json").is_file()
+    assert (res_dir / "test_confusion_matrix.png").is_file()
+    assert (res_dir / "test_roc_curve.png").is_file()

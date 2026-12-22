@@ -15,6 +15,8 @@ from src.data.dataset import (
     CLASS_TO_IDX,
     IDX_TO_CLASS,
     DeepfakeImageDataset,
+    load_split_manifest,
+    load_split_manifests,
     scan_dataset_splits,
     verify_split_directories,
 )
@@ -189,3 +191,225 @@ def test_exploration_notebook_is_valid_nbformat() -> None:
     data = json.loads(nb_path.read_text(encoding="utf-8"))
     assert data["nbformat"] == 4
     assert len(data["cells"]) >= 6
+
+
+def test_manifest_save_and_reuse_without_rescanning_and_relocation(tmp_path, monkeypatch) -> None:
+    base_a = _build_synthetic_kaggle_tree(tmp_path / "session_a")
+    base_b = _build_synthetic_kaggle_tree(tmp_path / "session_b")
+    manifest_path = tmp_path / "drive_manifests" / "manifest.csv"
+    summary_path = tmp_path / "drive_manifests" / "manifest_summary.json"
+
+    cfg_a = load_config(
+        "configs/default.yaml",
+        cli_overrides=[
+            f"paths.dataset_dir={base_a.as_posix()}",
+            f"paths.manifest_path={manifest_path.as_posix()}",
+            f"paths.manifest_summary_path={summary_path.as_posix()}",
+            "compute.device=cpu",
+            "compute.num_workers=0",
+            "data.reuse_manifest=true",
+            "data.save_manifest=true",
+            "training.batch_size=2",
+            "training.eval_batch_size=2",
+        ],
+    )
+
+    first_loaders = build_dataloaders(config=cfg_a, seed=42)
+    assert manifest_path.is_file()
+    assert summary_path.is_file()
+    assert first_loaders.report.get("loaded_from_manifest") is None
+
+    # Ensure second call does not invoke scan_dataset_splits and resolves relocated session_b root
+    import src.data.dataloader as dl_mod
+
+    def _fail_if_rescanned(*args, **kwargs):
+        raise AssertionError("scan_dataset_splits should not be called when reusing saved manifest")
+
+    monkeypatch.setattr(dl_mod, "scan_dataset_splits", _fail_if_rescanned)
+
+    cfg_b = load_config(
+        "configs/default.yaml",
+        cli_overrides=[
+            f"paths.dataset_dir={base_b.as_posix()}",
+            f"paths.manifest_path={manifest_path.as_posix()}",
+            f"paths.manifest_summary_path={summary_path.as_posix()}",
+            "compute.device=cpu",
+            "compute.num_workers=0",
+            "data.reuse_manifest=true",
+            "training.batch_size=2",
+            "training.eval_batch_size=2",
+        ],
+    )
+    second_loaders = build_dataloaders(config=cfg_b, seed=42)
+    assert second_loaders.report.get("loaded_from_manifest") is True
+    assert len(second_loaders.datasets["train"]) == len(first_loaders.datasets["train"])
+    assert str(second_loaders.datasets["train"].samples[0].filepath).startswith(str(base_b))
+
+
+def test_load_split_manifest_enforces_class_contract_and_validates_files(tmp_path) -> None:
+    bad_manifest = tmp_path / "bad_manifest.csv"
+    img_path = tmp_path / "img.png"
+    _save_rgb(img_path, seed_val=1, size=(64, 64))
+    bad_manifest.write_text(
+        f"filepath,relative_path,label,label_name,split\n{img_path},,1,Real,train\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Real=0, Fake=1"):
+        load_split_manifest(bad_manifest, verify_exists=True)
+
+    with pytest.raises(FileNotFoundError):
+        load_split_manifest(tmp_path / "missing.csv")
+
+
+def test_regularized_colab_notebook_is_valid_nbformat() -> None:
+    nb_path = Path("notebooks/02b_xception_regularized_colab.ipynb")
+    assert nb_path.exists()
+    raw_text = nb_path.read_text(encoding="utf-8")
+    data = json.loads(raw_text)
+    assert data["nbformat"] == 4
+    assert len(data["cells"]) >= 6
+    for required_token in (
+        "train_20k.csv",
+        "val_4k.csv",
+        "test_full.csv",
+        "verified_dataset.csv",
+        "RUN_FINAL_TEST_EVAL",
+        "evaluate_saved_checkpoint",
+    ):
+        assert required_token in raw_text
+
+
+def test_load_separate_drive_split_manifests_and_verified_csv(tmp_path) -> None:
+    outer = tmp_path / "kaggle_cache"
+    _build_synthetic_kaggle_tree(outer, nested_dataset_folder=True)
+    manifests_dir = tmp_path / "drive_manifests"
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+
+    # Separate Drive manifests storing relative image paths in `filepath` (without `split` or `label_name`)
+    (manifests_dir / "train_20k.csv").write_text(
+        "filepath,label\n"
+        "Train/Real/real_tr_0.png,0\n"
+        "Train\\Fake\\fake_tr_0.png,1\n",
+        encoding="utf-8",
+    )
+    (manifests_dir / "val_4k.csv").write_text(
+        "filepath,label\n"
+        "Validation/Real/real_va_0.png,0\n"
+        "Validation/Fake/fake_va_0.png,1\n",
+        encoding="utf-8",
+    )
+    (manifests_dir / "test_full.csv").write_text(
+        "filepath,label\n"
+        "Dataset/Test/Real/real_te_0.png,0\n"
+        "Test/Fake/fake_te_0.png,1\n",
+        encoding="utf-8",
+    )
+    (manifests_dir / "verified_dataset.csv").write_text(
+        "filepath,label,split\n"
+        "Train/Real/real_tr_0.png,0,Train\n"
+        "Validation/Fake/fake_va_0.png,1,Validation\n"
+        "Test/Real/real_te_0.png,0,Test\n",
+        encoding="utf-8",
+    )
+
+    samples_sep, report_sep = load_split_manifests(
+        split_manifest_paths={
+            "train": manifests_dir / "train_20k.csv",
+            "val": manifests_dir / "val_4k.csv",
+            "test": manifests_dir / "test_full.csv",
+        },
+        dataset_dir=outer,
+        expected_counts={"train": 2, "val": 2, "test": 2},
+    )
+    assert report_sep["loaded_from_manifest"] is True
+    assert len(samples_sep["train"]) == 2
+    assert samples_sep["train"][0].label == 0 and samples_sep["train"][0].label_name == "Real"
+    assert samples_sep["train"][1].label == 1 and samples_sep["train"][1].label_name == "Fake"
+    assert samples_sep["test"][0].filepath.exists()
+
+    samples_ver, report_ver = load_split_manifest(
+        manifest_path=manifests_dir / "verified_dataset.csv",
+        dataset_dir=outer,
+    )
+    assert report_ver["loaded_from_manifest"] is True
+    assert len(samples_ver["train"]) == 1
+    assert len(samples_ver["val"]) == 1
+    assert len(samples_ver["test"]) == 1
+
+
+def test_strict_manifest_mode_blocks_rescan_fallback_and_validates_counts(tmp_path, monkeypatch) -> None:
+    base = _build_synthetic_kaggle_tree(tmp_path / "ds_strict")
+    manifests_dir = tmp_path / "manifests"
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+
+    # Missing manifest must raise FileNotFoundError instead of scanning full dataset
+    cfg_missing = load_config(
+        "configs/default.yaml",
+        cli_overrides=[
+            f"paths.dataset_dir={base.as_posix()}",
+            f"paths.manifest_path={(manifests_dir / 'missing.csv').as_posix()}",
+            "data.require_manifest=true",
+            "compute.device=cpu",
+            "compute.num_workers=0",
+        ],
+    )
+    with pytest.raises(FileNotFoundError, match="require_manifest=True"):
+        build_dataloaders(config=cfg_missing)
+
+    # Present split manifests must load exact records without calling scan_dataset_splits
+    (manifests_dir / "train_20k.csv").write_text(
+        "filepath,label\nTrain/Real/real_tr_0.png,0\nTrain/Fake/fake_tr_0.png,1\n",
+        encoding="utf-8",
+    )
+    (manifests_dir / "val_4k.csv").write_text(
+        "filepath,label\nValidation/Real/real_va_0.png,0\nValidation/Fake/fake_va_0.png,1\n",
+        encoding="utf-8",
+    )
+    (manifests_dir / "test_full.csv").write_text(
+        "filepath,label\nTest/Real/real_te_0.png,0\nTest/Fake/fake_te_0.png,1\n",
+        encoding="utf-8",
+    )
+
+    import src.data.dataloader as dl_mod
+
+    monkeypatch.setattr(
+        dl_mod,
+        "scan_dataset_splits",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Should never rescan dataset")),
+    )
+
+    cfg_wrong_count = load_config(
+        "configs/default.yaml",
+        cli_overrides=[
+            f"paths.dataset_dir={base.as_posix()}",
+            f"paths.split_manifests.train={(manifests_dir / 'train_20k.csv').as_posix()}",
+            f"paths.split_manifests.val={(manifests_dir / 'val_4k.csv').as_posix()}",
+            f"paths.split_manifests.test={(manifests_dir / 'test_full.csv').as_posix()}",
+            "data.require_manifest=true",
+            "data.expected_split_counts={train: 20000, val: 4000, test: 10905}",
+            "compute.device=cpu",
+            "compute.num_workers=0",
+        ],
+    )
+    with pytest.raises(ValueError, match="count mismatch"):
+        build_dataloaders(config=cfg_wrong_count)
+
+    cfg_exact = load_config(
+        "configs/default.yaml",
+        cli_overrides=[
+            f"paths.dataset_dir={base.as_posix()}",
+            f"paths.split_manifests.train={(manifests_dir / 'train_20k.csv').as_posix()}",
+            f"paths.split_manifests.val={(manifests_dir / 'val_4k.csv').as_posix()}",
+            f"paths.split_manifests.test={(manifests_dir / 'test_full.csv').as_posix()}",
+            "data.require_manifest=true",
+            "data.expected_split_counts={train: 2, val: 2, test: 2}",
+            "training.batch_size=2",
+            "training.eval_batch_size=2",
+            "compute.device=cpu",
+            "compute.num_workers=0",
+        ],
+    )
+    loaders = build_dataloaders(config=cfg_exact, seed=42)
+    assert len(loaders.datasets["train"]) == 2
+    assert len(loaders.datasets["val"]) == 2
+    assert len(loaders.datasets["test"]) == 2

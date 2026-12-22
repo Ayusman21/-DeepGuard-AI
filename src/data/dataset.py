@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+import json
+import os
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+import pandas as pd
 from PIL import Image, UnidentifiedImageError
 from torch.utils.data import Dataset
 
@@ -337,6 +340,351 @@ def scan_dataset_splits(
         "source_identity_leakage_limitation": leakage_note,
     }
 
+    return samples_by_split, report
+
+
+def _optional_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text if text else None
+
+
+def _optional_int(value: Any) -> int | None:
+    text = _optional_str(value)
+    if text is None:
+        return None
+    return int(float(text))
+
+
+def save_split_manifest(
+    samples_by_split: Mapping[str, Sequence[SampleRecord]],
+    report: Mapping[str, Any],
+    manifest_path: str | Path,
+    summary_path: str | Path | None = None,
+    relative_root: str | Path | None = None,
+) -> Path:
+    """Persist verified split sample records and summary JSON for fast Colab manifest reuse."""
+    target = Path(manifest_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    root_str = str(relative_root) if relative_root is not None else str(report.get("resolved_root", ""))
+    root_path = Path(root_str).resolve() if root_str else None
+
+    rows: list[dict[str, Any]] = []
+    for split_key, records in samples_by_split.items():
+        for rec in records:
+            resolved_file = rec.filepath.resolve()
+            rel_path = ""
+            if root_path is not None:
+                try:
+                    rel_path = resolved_file.relative_to(root_path).as_posix()
+                except ValueError:
+                    rel_path = ""
+            rows.append(
+                {
+                    "filepath": str(resolved_file),
+                    "relative_path": rel_path,
+                    "label": int(rec.label),
+                    "label_name": rec.label_name,
+                    "split": split_key,
+                    "sha256": rec.sha256 or "",
+                    "width": rec.width if rec.width is not None else "",
+                    "height": rec.height if rec.height is not None else "",
+                    "mode": rec.mode or "",
+                    "group_id": rec.group_id or "",
+                }
+            )
+
+    df = pd.DataFrame(rows)
+    tmp_csv = target.with_name(f"{target.name}.tmp")
+    df.to_csv(tmp_csv, index=False)
+    os.replace(tmp_csv, target)
+
+    if summary_path is not None:
+        summary_target = Path(summary_path)
+        summary_target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_json = summary_target.with_name(f"{summary_target.name}.tmp")
+        with tmp_json.open("w", encoding="utf-8") as handle:
+            json.dump(dict(report), handle, indent=2)
+        os.replace(tmp_json, summary_target)
+
+    return target
+
+
+def _resolve_manifest_row_path(
+    raw_filepath: str,
+    rel_path: str | None,
+    split_key: str,
+    dataset_dir: str | Path | None,
+    resolved_root: Path | None,
+    verify_exists: bool,
+) -> Path:
+    """Resolve an image path from a manifest row supporting relative paths in ``filepath``."""
+    cleaned_raw = raw_filepath.replace("\\", "/").strip()
+    cleaned_rel = rel_path.replace("\\", "/").strip() if rel_path else None
+
+    if resolved_root is not None or dataset_dir is not None:
+        base_ds = Path(dataset_dir) if dataset_dir is not None else None
+        candidates: list[Path] = []
+
+        if cleaned_rel:
+            if resolved_root is not None:
+                candidates.append(resolved_root / cleaned_rel)
+            if base_ds is not None and base_ds != resolved_root:
+                candidates.append(base_ds / cleaned_rel)
+
+        raw_path_obj = Path(cleaned_raw)
+        if not raw_path_obj.is_absolute():
+            if resolved_root is not None:
+                candidates.append(resolved_root / cleaned_raw)
+                split_folder = DEFAULT_SPLIT_DIR_NAMES.get(split_key, split_key)
+                if not cleaned_raw.lower().startswith(f"{split_folder.lower()}/"):
+                    candidates.append(resolved_root / split_folder / cleaned_raw)
+            if base_ds is not None and base_ds != resolved_root:
+                candidates.append(base_ds / cleaned_raw)
+        else:
+            candidates.append(raw_path_obj)
+
+        for cand in candidates:
+            if cand.exists():
+                return cand
+        if not verify_exists and candidates:
+            return candidates[0]
+
+        raise FileNotFoundError(
+            f"Manifest image '{cleaned_rel or cleaned_raw}' not found under dataset directory "
+            f"'{dataset_dir or resolved_root}'. Checked: {[str(c) for c in candidates]}"
+        )
+
+    sample_path = Path(cleaned_raw)
+    if verify_exists and not sample_path.exists():
+        raise FileNotFoundError(f"Manifest image path does not exist: {sample_path}")
+    return sample_path
+
+
+def _parse_manifest_label(row: Mapping[str, Any]) -> tuple[int, str]:
+    """Parse and validate explicit Real=0 / Fake=1 label from a manifest row."""
+    raw_label = _optional_str(row.get("label"))
+    raw_label_name = _optional_str(row.get("label_name")) or _optional_str(row.get("class"))
+
+    if raw_label is None and raw_label_name is None:
+        raise ValueError("Manifest row is missing both 'label' and 'label_name' columns.")
+
+    if raw_label is not None:
+        label = int(float(raw_label))
+        if label not in IDX_TO_CLASS:
+            raise ValueError(f"Invalid binary label {label}; expected 0 (Real) or 1 (Fake).")
+        if raw_label_name is not None:
+            expected = CLASS_TO_IDX.get(raw_label_name.lower())
+            if expected is None or expected != label:
+                raise ValueError(
+                    f"Manifest class contract violation: label_name='{raw_label_name}', label={label}. "
+                    "Expected Real=0, Fake=1."
+                )
+        return label, IDX_TO_CLASS[label]
+
+    assert raw_label_name is not None
+    mapped = CLASS_TO_IDX.get(raw_label_name.lower())
+    if mapped is None:
+        raise ValueError(
+            f"Unknown label_name '{raw_label_name}' in manifest; expected Real or Fake."
+        )
+    return mapped, IDX_TO_CLASS[mapped]
+
+
+def _read_manifest_records(
+    manifest_file: Path,
+    dataset_dir: str | Path | None,
+    resolved_root: Path | None,
+    verify_exists: bool,
+    default_split: str | None = None,
+) -> list[SampleRecord]:
+    if not manifest_file.is_file():
+        raise FileNotFoundError(f"Manifest file not found: {manifest_file}")
+
+    df = pd.read_csv(manifest_file, keep_default_na=False)
+    if "filepath" not in df.columns:
+        raise ValueError(f"Manifest '{manifest_file}' is missing required 'filepath' column.")
+    if "label" not in df.columns and "label_name" not in df.columns and "class" not in df.columns:
+        raise ValueError(
+            f"Manifest '{manifest_file}' must contain 'label' and/or 'label_name' column."
+        )
+    if default_split is None and "split" not in df.columns:
+        raise ValueError(
+            f"Combined manifest '{manifest_file}' is missing required 'split' column."
+        )
+
+    records: list[SampleRecord] = []
+    for row in df.to_dict(orient="records"):
+        raw_split = _optional_str(row.get("split"))
+        if raw_split is not None:
+            split_key = SPLIT_ALIASES.get(raw_split.lower(), raw_split.lower())
+        elif default_split is not None:
+            split_key = default_split
+        else:
+            raise ValueError(f"Manifest '{manifest_file}' contains a row with empty 'split'.")
+
+        label, label_name = _parse_manifest_label(row)
+        sample_path = _resolve_manifest_row_path(
+            raw_filepath=str(row["filepath"]),
+            rel_path=_optional_str(row.get("relative_path")),
+            split_key=split_key,
+            dataset_dir=dataset_dir,
+            resolved_root=resolved_root,
+            verify_exists=verify_exists,
+        )
+        records.append(
+            SampleRecord(
+                filepath=sample_path,
+                label=label,
+                label_name=label_name,
+                split=split_key,
+                sha256=_optional_str(row.get("sha256")),
+                width=_optional_int(row.get("width")),
+                height=_optional_int(row.get("height")),
+                mode=_optional_str(row.get("mode")),
+                group_id=_optional_str(row.get("group_id")),
+            )
+        )
+    return records
+
+
+def _build_manifest_report(
+    samples_by_split: Mapping[str, Sequence[SampleRecord]],
+    resolved_root: Path | None,
+    manifest_sources: Mapping[str, str] | str,
+    summary_path: str | Path | None = None,
+) -> dict[str, Any]:
+    report: dict[str, Any] = {}
+    if summary_path is not None and Path(summary_path).is_file():
+        with Path(summary_path).open("r", encoding="utf-8") as handle:
+            report = json.load(handle)
+    else:
+        split_stats: dict[str, Any] = {}
+        for split_key, recs in samples_by_split.items():
+            counts = Counter(r.label_name for r in recs)
+            total = len(recs)
+            real_c = counts.get("Real", 0)
+            fake_c = counts.get("Fake", 0)
+            split_stats[split_key] = {
+                "total_valid": total,
+                "class_counts": {"Real": real_c, "Fake": fake_c},
+                "class_proportions": {
+                    "Real": round(real_c / total, 4) if total else 0.0,
+                    "Fake": round(fake_c / total, 4) if total else 0.0,
+                },
+            }
+        report = {
+            "resolved_root": str(resolved_root.resolve()) if resolved_root is not None else "",
+            "class_mapping": {"Real": 0, "Fake": 1},
+            "total_valid_images": sum(len(v) for v in samples_by_split.values()),
+            "split_stats": split_stats,
+        }
+
+    report["loaded_from_manifest"] = True
+    report["manifest_path"] = (
+        dict(manifest_sources)
+        if isinstance(manifest_sources, Mapping)
+        else str(Path(manifest_sources).resolve())
+    )
+    return report
+
+
+def load_split_manifest(
+    manifest_path: str | Path,
+    dataset_dir: str | Path | None = None,
+    summary_path: str | Path | None = None,
+    verify_exists: bool = True,
+    required_splits: Sequence[str] = ("train", "val", "test"),
+) -> tuple[dict[str, list[SampleRecord]], dict[str, Any]]:
+    """Load a combined split manifest CSV (e.g. ``manifest.csv`` or ``verified_dataset.csv``)."""
+    manifest_file = Path(manifest_path)
+    resolved_root: Path | None = None
+    if dataset_dir is not None and Path(dataset_dir).exists():
+        try:
+            resolved_root = locate_dataset_root(dataset_dir)
+        except FileNotFoundError:
+            resolved_root = Path(dataset_dir)
+
+    all_records = _read_manifest_records(
+        manifest_file=manifest_file,
+        dataset_dir=dataset_dir,
+        resolved_root=resolved_root,
+        verify_exists=verify_exists,
+        default_split=None,
+    )
+
+    samples_by_split: dict[str, list[SampleRecord]] = {sp: [] for sp in required_splits}
+    for rec in all_records:
+        if rec.split in samples_by_split:
+            samples_by_split[rec.split].append(rec)
+
+    for split_key in required_splits:
+        if not samples_by_split[split_key]:
+            raise ValueError(
+                f"Loaded manifest '{manifest_file}' has 0 samples for required split '{split_key}'."
+            )
+
+    report = _build_manifest_report(
+        samples_by_split=samples_by_split,
+        resolved_root=resolved_root,
+        manifest_sources=str(manifest_file),
+        summary_path=summary_path,
+    )
+    return samples_by_split, report
+
+
+def load_split_manifests(
+    split_manifest_paths: Mapping[str, str | Path],
+    dataset_dir: str | Path | None = None,
+    summary_path: str | Path | None = None,
+    verify_exists: bool = True,
+    required_splits: Sequence[str] = ("train", "val", "test"),
+    expected_counts: Mapping[str, int] | None = None,
+) -> tuple[dict[str, list[SampleRecord]], dict[str, Any]]:
+    """Load separate per-split manifest CSVs (e.g. ``train_20k.csv``, ``val_4k.csv``, ``test_full.csv``)."""
+    resolved_root: Path | None = None
+    if dataset_dir is not None and Path(dataset_dir).exists():
+        try:
+            resolved_root = locate_dataset_root(dataset_dir)
+        except FileNotFoundError:
+            resolved_root = Path(dataset_dir)
+
+    samples_by_split: dict[str, list[SampleRecord]] = {}
+    resolved_sources: dict[str, str] = {}
+    for split_key in required_splits:
+        if split_key not in split_manifest_paths or not split_manifest_paths[split_key]:
+            raise ValueError(
+                f"Missing manifest path for required split '{split_key}' in split_manifests."
+            )
+        manifest_file = Path(split_manifest_paths[split_key])
+        records = _read_manifest_records(
+            manifest_file=manifest_file,
+            dataset_dir=dataset_dir,
+            resolved_root=resolved_root,
+            verify_exists=verify_exists,
+            default_split=split_key,
+        )
+        if not records:
+            raise ValueError(f"Split manifest '{manifest_file}' contains 0 records for '{split_key}'.")
+        samples_by_split[split_key] = records
+        resolved_sources[split_key] = str(manifest_file.resolve())
+
+    if expected_counts:
+        for split_key, expected_n in expected_counts.items():
+            if split_key in samples_by_split and len(samples_by_split[split_key]) != int(expected_n):
+                raise ValueError(
+                    f"Split '{split_key}' count mismatch: expected {int(expected_n)} records from "
+                    f"manifest '{resolved_sources[split_key]}', got {len(samples_by_split[split_key])}."
+                )
+
+    report = _build_manifest_report(
+        samples_by_split=samples_by_split,
+        resolved_root=resolved_root,
+        manifest_sources=resolved_sources,
+        summary_path=summary_path,
+    )
     return samples_by_split, report
 
 
