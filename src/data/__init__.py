@@ -1,4 +1,4 @@
-"""Dataset, transform, and DataLoader interfaces for DeepGuard-AI."""
+"""Dataset, transform, frequency extraction, and DataLoader interfaces for DeepGuard-AI."""
 
 from src.data.dataloader import DataLoadersBundle, build_dataloaders, build_datasets
 from src.data.dataset import (
@@ -13,6 +13,22 @@ from src.data.dataset import (
     scan_dataset_splits,
     verify_split_directories,
 )
+from src.data.frequency import (
+    DCTExtractor,
+    FFTExtractor,
+    FrequencyTransform,
+    NORMALIZATION_PRESETS,
+    XCEPTION41_MEAN,
+    XCEPTION41_STD,
+    clear_dct_cache,
+    create_dct_matrix,
+    extract_dct_magnitude,
+    extract_fft_magnitude,
+    get_frequency_transform_from_config,
+    normalize_rgb_tensor,
+    unnormalize_rgb_tensor,
+    validate_rgb_tensor,
+)
 from src.data.transforms import (
     IMAGENET_MEAN,
     IMAGENET_STD,
@@ -25,23 +41,37 @@ from src.data.transforms import (
 
 __all__ = [
     "CLASS_TO_IDX",
+    "DCTExtractor",
     "DataLoadersBundle",
     "DeepfakeImageDataset",
+    "FFTExtractor",
+    "FrequencyTransform",
     "IDX_TO_CLASS",
     "IMAGENET_MEAN",
     "IMAGENET_STD",
+    "NORMALIZATION_PRESETS",
     "SampleRecord",
+    "XCEPTION41_MEAN",
+    "XCEPTION41_STD",
     "apply_transform",
     "build_dataloaders",
     "build_datasets",
+    "clear_dct_cache",
+    "create_dct_matrix",
     "denormalize_tensor",
+    "extract_dct_magnitude",
+    "extract_fft_magnitude",
     "get_eval_transforms",
+    "get_frequency_transform_from_config",
     "get_train_transforms",
     "get_transforms",
     "load_split_manifest",
     "load_split_manifests",
     "locate_dataset_root",
+    "normalize_rgb_tensor",
     "save_split_manifest",
     "scan_dataset_splits",
+    "unnormalize_rgb_tensor",
+    "validate_rgb_tensor",
     "verify_split_directories",
 ]

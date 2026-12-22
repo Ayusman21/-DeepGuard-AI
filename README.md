@@ -1,0 +1,82 @@
+# DeepGuard-AI
+
+Deepfake detection research project investigating spatial and frequency-domain feature fusion in PyTorch.
+
+Predictions from these models are probabilistic estimates of synthetic or manipulated artifacts, not definitive proof of manipulation.
+
+## Repository Layout
+
+```text
+DeepGuard-AI/
+├── configs/
+│   ├── default.yaml                  # Base configuration
+│   ├── colab_drive.yaml              # Google Colab + Drive path overrides
+│   ├── xception.yaml                 # Baseline Xception41 config
+│   └── xception_regularized.yaml     # Regularized Xception41 (299x299, [0.5, 0.5, 0.5])
+├── notebooks/
+│   ├── 01_dataset_exploration.ipynb
+│   ├── 02_xception_training.ipynb
+│   ├── 02b_xception_regularized_colab.ipynb
+│   └── 03_frequency_exploration.ipynb
+├── src/
+│   ├── data/
+│   │   ├── dataset.py                # Verified splits (Real=0, Fake=1) & manifest reuse
+│   │   ├── dataloader.py             # CPU/CUDA DataLoader builders
+│   │   ├── frequency.py              # Differentiable 2D FFT, 2D DCT-II & unnormalization
+│   │   └── transforms.py             # Frequency-safe Albumentations pipelines
+│   ├── evaluation/metrics.py         # Accuracy, precision, recall, F1, ROC-AUC, plots
+│   ├── models/xception.py            # Xception41 baseline classifier
+│   ├── preprocessing/                # KaggleHub downloader, exploration, frame & face extraction
+│   ├── training/                     # Trainer (AMP, early stopping, resume) & CLI runner
+│   └── utils/                        # YAML config layering, seeds, device helpers, logging
+├── tests/                            # CPU unit tests
+├── requirements.txt                  # Local environment dependencies
+└── requirements-colab.txt            # Portable Colab/Linux runtime dependencies
+```
+
+## Setup
+
+Local development and testing:
+
+```bash
+pip install -r requirements.txt
+python -m pytest tests/ -v
+```
+
+Google Colab (keeps Colab's preinstalled CUDA PyTorch build):
+
+```bash
+pip install -r requirements-colab.txt
+```
+
+## Spatial-Frequency Feature Extraction (`src/data/frequency.py`)
+
+`src/data/frequency.py` provides differentiable PyTorch transforms (`FFTExtractor`, `DCTExtractor`, and `FrequencyTransform`) exported via `src.data`.
+
+- **2D FFT (`extract_fft_magnitude`)**: Computes `torch.fft.fft2(..., dim=(-2, -1), norm="ortho")`, centers the DC component with `torch.fft.fftshift`, and applies `log1p(|F|)`.
+- **2D DCT-II (`extract_dct_magnitude`)**: Constructs cached orthonormal 1D DCT-II basis matrices $C_H \in \mathbb{R}^{H \times H}$ and $C_W \in \mathbb{R}^{W \times W}$, computes $D = C_H X C_W^\top$ (matching `scipy.fft.dctn(..., type=2, norm="ortho")` on both square and rectangular inputs), and applies `log1p(|D|)`.
+- **Unified Interface (`FrequencyTransform`)**: Accepts `(B, 3, H, W)` RGB tensors and outputs:
+  - `mode="fft"` -> `(B, 3, H, W)`
+  - `mode="dct"` -> `(B, 3, H, W)`
+  - `mode="both"` -> `(B, 6, H, W)` (`[FFT, DCT]` concatenated along channel dim)
+- **Normalization & Precision**: Extractors expect `[0, 1]` RGB floats. Use `unnormalize_rgb_tensor(...)` or pass `input_normalization="imagenet" | "xception41"` (or custom `mean`/`std`) to `FrequencyTransform` when consuming standardized `DataLoader` tensors. All spectral math runs in `float32` (disabling autocast internally) with autograd gradients preserved.
+
+### Limitations
+
+- Taking magnitudes discards FFT phase and DCT coefficient signs.
+- `DCTExtractor` applies a full-image 2D DCT-II rather than JPEG's 8x8 block-based DCT.
+- Spectral patterns can also arise from benign resizing, sharpening, or re-compression, so frequency features alone never establish manipulation.
+
+### Example
+
+```python
+import torch
+from src.data import FrequencyTransform, normalize_rgb_tensor
+
+x_unit = torch.rand(2, 3, 224, 224, requires_grad=True)
+x_norm = normalize_rgb_tensor(x_unit, preset="xception41")
+
+transform = FrequencyTransform(mode="both", input_normalization="xception41")
+features = transform(x_norm)  # (2, 6, 224, 224), torch.float32
+features.sum().backward()
+```
