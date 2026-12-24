@@ -15,7 +15,8 @@ DeepGuard-AI/
 │   ├── xception_regularized.yaml     # Regularized Xception41 (299x299, [0.5, 0.5, 0.5])
 │   ├── fft_cnn.yaml                  # FFT-domain CNN config
 │   ├── dct_cnn.yaml                  # DCT-II-domain CNN config
-│   └── frequency_cnn_both.yaml       # Combined FFT + DCT-II CNN config
+│   ├── frequency_cnn_both.yaml       # Combined FFT + DCT-II CNN config
+│   └── hybrid_fusion.yaml            # Spatial-frequency concatenation fusion config
 ├── notebooks/
 │   ├── 01_dataset_exploration.ipynb
 │   ├── 02_xception_training.ipynb
@@ -31,6 +32,7 @@ DeepGuard-AI/
 │   ├── models/
 │   │   ├── __init__.py               # Unified build_model factory
 │   │   ├── frequency_cnn.py          # Lightweight FFT/DCT-II CNN classifier
+│   │   ├── hybrid_fusion.py          # Spatial-frequency concatenation fusion classifier
 │   │   └── xception.py               # Xception41 baseline classifier
 │   ├── preprocessing/                # KaggleHub downloader, exploration, frame & face extraction
 │   ├── training/                     # Trainer (AMP, early stopping, resume) & CLI runner
@@ -96,4 +98,16 @@ features.sum().backward()
 
 ```bash
 python -m src.training.train --config configs/default.yaml --override configs/fft_cnn.yaml
+```
+
+## Spatial-Frequency Concatenation Fusion (`src/models/hybrid_fusion.py`)
+
+`HybridFusionClassifier` combines embeddings from `XceptionDeepfakeClassifier` (spatial branch) and `FrequencyCNNClassifier` (frequency branch) over the same normalized RGB batch `(B, 3, H, W)`.
+
+- **Fusion Head**: Concatenates the spatial embedding `(B, 2048)` and frequency embedding `(B, 256)` into `(B, 2304)`, then applies `Linear(2304, 256) -> ReLU -> Dropout(0.4) -> Linear(256, 2)` returning raw logits `(B, 2)`. Unused standalone classification heads on both sub-branches are replaced with `nn.Identity()`.
+- **Modes & Freezing**: Registered under `architecture="hybrid_fusion"` in `build_model` with `fusion_mode="concat"` and `frequency_mode` in `{"fft", "dct", "both"}`. `set_backbone_trainable` toggles only the spatial backbone while keeping the frequency branch and fusion classifier trainable.
+- **Explainability Targets**: `get_target_layers()` exposes the spatial Xception target layer for image-space Grad-CAM, while `get_frequency_target_layers()` exposes the final frequency CNN conv layer (whose activation maps align with 2D spectral coordinates rather than pixel coordinates).
+
+```bash
+python -m src.training.train --config configs/default.yaml --override configs/hybrid_fusion.yaml
 ```

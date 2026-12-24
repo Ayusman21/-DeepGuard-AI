@@ -10,24 +10,30 @@ from torch import nn
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ConvBlock": ("src.models.frequency_cnn", "ConvBlock"),
     "FrequencyCNNClassifier": ("src.models.frequency_cnn", "FrequencyCNNClassifier"),
+    "HybridFusionClassifier": ("src.models.hybrid_fusion", "HybridFusionClassifier"),
     "SUPPORTED_FREQUENCY_ARCHITECTURES": (
         "src.models.frequency_cnn",
         "SUPPORTED_FREQUENCY_ARCHITECTURES",
     ),
+    "SUPPORTED_FUSION_MODES": ("src.models.hybrid_fusion", "SUPPORTED_FUSION_MODES"),
     "SUPPORTED_XCEPTION_BACKBONES": ("src.models.xception", "SUPPORTED_XCEPTION_BACKBONES"),
     "XceptionClassifier": ("src.models.xception", "XceptionClassifier"),
     "XceptionDeepfakeClassifier": ("src.models.xception", "XceptionDeepfakeClassifier"),
     "build_frequency_cnn_model": ("src.models.frequency_cnn", "build_frequency_cnn_model"),
+    "build_hybrid_fusion_model": ("src.models.hybrid_fusion", "build_hybrid_fusion_model"),
     "build_xception_model": ("src.models.xception", "build_xception_model"),
 }
 
 __all__ = [
     "ConvBlock",
     "FrequencyCNNClassifier",
+    "HybridFusionClassifier",
     "SUPPORTED_FREQUENCY_ARCHITECTURES",
+    "SUPPORTED_FUSION_MODES",
     "XceptionClassifier",
     "XceptionDeepfakeClassifier",
     "build_frequency_cnn_model",
+    "build_hybrid_fusion_model",
     "build_model",
     "build_xception_model",
 ]
@@ -82,9 +88,18 @@ def build_model(
             model_cfg["input_std"] = data_cfg["std"]
         return freq_mod.build_frequency_cnn_model(model_cfg)
 
+    if arch == "hybrid_fusion":
+        hybrid_mod = import_module("src.models.hybrid_fusion")
+        if "input_mean" not in model_cfg and "mean" in data_cfg:
+            model_cfg["input_mean"] = data_cfg["mean"]
+        if "input_std" not in model_cfg and "std" in data_cfg:
+            model_cfg["input_std"] = data_cfg["std"]
+        return hybrid_mod.build_hybrid_fusion_model(model_cfg)
+
     available = sorted(
         list(xception_mod.SUPPORTED_XCEPTION_BACKBONES.keys())
         + list(freq_mod.SUPPORTED_FREQUENCY_ARCHITECTURES.keys())
+        + ["hybrid_fusion"]
     )
     raise ValueError(
         f"Architecture '{arch}' is not implemented yet or unknown. "
