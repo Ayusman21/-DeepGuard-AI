@@ -16,23 +16,27 @@ DeepGuard-AI/
 │   ├── fft_cnn.yaml                  # FFT-domain CNN config
 │   ├── dct_cnn.yaml                  # DCT-II-domain CNN config
 │   ├── frequency_cnn_both.yaml       # Combined FFT + DCT-II CNN config
-│   └── hybrid_fusion.yaml            # Spatial-frequency concatenation fusion config
+│   ├── hybrid_fusion.yaml            # Spatial-frequency concatenation fusion config
+│   └── hybrid_attention.yaml         # Spatial-frequency attention fusion config
 ├── notebooks/
 │   ├── 01_dataset_exploration.ipynb
 │   ├── 02_xception_training.ipynb
 │   ├── 02b_xception_regularized_colab.ipynb
-│   └── 03_frequency_exploration.ipynb
+│   ├── 03_frequency_exploration.ipynb
+│   └── 04_gradcam_exploration.ipynb
 ├── src/
 │   ├── data/
 │   │   ├── dataset.py                # Verified splits (Real=0, Fake=1) & manifest reuse
 │   │   ├── dataloader.py             # CPU/CUDA DataLoader builders
 │   │   ├── frequency.py              # Differentiable 2D FFT, 2D DCT-II & unnormalization
 │   │   └── transforms.py             # Frequency-safe Albumentations pipelines
-│   ├── evaluation/metrics.py         # Accuracy, precision, recall, F1, ROC-AUC, plots
+│   ├── evaluation/
+│   │   ├── gradcam.py                # Spatial & frequency Grad-CAM + visualization
+│   │   └── metrics.py                # Accuracy, precision, recall, F1, ROC-AUC, plots
 │   ├── models/
 │   │   ├── __init__.py               # Unified build_model factory
 │   │   ├── frequency_cnn.py          # Lightweight FFT/DCT-II CNN classifier
-│   │   ├── hybrid_fusion.py          # Spatial-frequency concatenation fusion classifier
+│   │   ├── hybrid_fusion.py          # Concatenation & attention hybrid fusion classifier
 │   │   └── xception.py               # Xception41 baseline classifier
 │   ├── preprocessing/                # KaggleHub downloader, exploration, frame & face extraction
 │   ├── training/                     # Trainer (AMP, early stopping, resume) & CLI runner
@@ -113,3 +117,14 @@ python -m src.training.train --config configs/default.yaml --override configs/ff
 python -m src.training.train --config configs/default.yaml --override configs/hybrid_fusion.yaml
 python -m src.training.train --config configs/default.yaml --override configs/hybrid_attention.yaml
 ```
+
+## Grad-CAM Explainability (`src/evaluation/gradcam.py`)
+
+`GradCAMExplainer` and `generate_gradcam` compute class-specific Grad-CAM maps in pure PyTorch using forward hooks and `torch.autograd.grad` over raw class logits (`0=Real`, `1=Fake`, or per-sample predicted classes), without mutating model weights, BatchNorm statistics, or parameter `.grad` buffers.
+
+- **Domain Selection**: Supports `domain="spatial"` (`XceptionDeepfakeClassifier` and `HybridFusionClassifier`) and `domain="frequency"` (`FrequencyCNNClassifier` and `HybridFusionClassifier`), rejecting mismatched pairs cleanly.
+- **State & Context Safety**: Forces `eval()` and `float32` attribution with temporary hook removal and original `.training` restoration inside `try...finally`, works inside `torch.no_grad()` and `torch.inference_mode()`, and supports frozen backbones by tracking input gradients cleanly.
+- **Visualization Separation**: `create_spatial_overlay` and `save_spatial_overlay` invert normalization (`tensor_to_rgb_uint8`) and handle OpenCV `RGB <-> BGR` conversions for spatial maps only, while `save_spectral_heatmap` plots frequency-domain attributions standalone with explicit FFT, DCT-II, or combined spectral coordinate labels instead of overlaying onto facial images.
+- **Attention & Uncertainty Caveats**: When using `fusion_mode="attention"`, `GradCAMResult.attention_weights` optionally exposes `[alpha_spatial, alpha_frequency]` separately from Grad-CAM. Softmax probabilities are uncalibrated model scores, and neither Grad-CAM maps nor attention weights constitute causal explanations or proof of manipulation.
+
+See [04_gradcam_exploration.ipynb](notebooks/04_gradcam_exploration.ipynb) for synthetic spatial and spectral walkthroughs without dataset downloads.
