@@ -12,7 +12,10 @@ DeepGuard-AI/
 │   ├── default.yaml                  # Base configuration
 │   ├── colab_drive.yaml              # Google Colab + Drive path overrides
 │   ├── xception.yaml                 # Baseline Xception41 config
-│   └── xception_regularized.yaml     # Regularized Xception41 (299x299, [0.5, 0.5, 0.5])
+│   ├── xception_regularized.yaml     # Regularized Xception41 (299x299, [0.5, 0.5, 0.5])
+│   ├── fft_cnn.yaml                  # FFT-domain CNN config
+│   ├── dct_cnn.yaml                  # DCT-II-domain CNN config
+│   └── frequency_cnn_both.yaml       # Combined FFT + DCT-II CNN config
 ├── notebooks/
 │   ├── 01_dataset_exploration.ipynb
 │   ├── 02_xception_training.ipynb
@@ -25,7 +28,10 @@ DeepGuard-AI/
 │   │   ├── frequency.py              # Differentiable 2D FFT, 2D DCT-II & unnormalization
 │   │   └── transforms.py             # Frequency-safe Albumentations pipelines
 │   ├── evaluation/metrics.py         # Accuracy, precision, recall, F1, ROC-AUC, plots
-│   ├── models/xception.py            # Xception41 baseline classifier
+│   ├── models/
+│   │   ├── __init__.py               # Unified build_model factory
+│   │   ├── frequency_cnn.py          # Lightweight FFT/DCT-II CNN classifier
+│   │   └── xception.py               # Xception41 baseline classifier
 │   ├── preprocessing/                # KaggleHub downloader, exploration, frame & face extraction
 │   ├── training/                     # Trainer (AMP, early stopping, resume) & CLI runner
 │   └── utils/                        # YAML config layering, seeds, device helpers, logging
@@ -79,4 +85,15 @@ x_norm = normalize_rgb_tensor(x_unit, preset="xception41")
 transform = FrequencyTransform(mode="both", input_normalization="xception41")
 features = transform(x_norm)  # (2, 6, 224, 224), torch.float32
 features.sum().backward()
+```
+
+## Frequency-Domain CNN (`src/models/frequency_cnn.py`)
+
+`FrequencyCNNClassifier` builds on `FrequencyTransform` to learn features from FFT magnitudes (`fft_cnn`), DCT-II magnitudes (`dct_cnn`), or concatenated FFT+DCT representations (`frequency_cnn`).
+
+- **Architecture**: Reuses `FrequencyTransform` (with normalization reversal from `data.mean` and `data.std`) followed by 4 `Conv2d -> BatchNorm2d -> ReLU -> MaxPool2d(2)` blocks (`32, 64, 128, 256` channels), `AdaptiveAvgPool2d((4, 4))`, `Flatten` (`4096`), `Linear(4096, embedding_dim)`, `ReLU`, `Dropout`, and `Linear(embedding_dim, 2)` returning raw logits `(B, 2)`.
+- **Factory & Configs**: Registered in `src/models/__init__.py` under `build_model` (`fft_cnn`, `dct_cnn`, `frequency_cnn`), with isolated YAML overrides in `configs/fft_cnn.yaml`, `configs/dct_cnn.yaml`, and `configs/frequency_cnn_both.yaml`. All frequency CNNs initialize from scratch without downloading pretrained weights.
+
+```bash
+python -m src.training.train --config configs/default.yaml --override configs/fft_cnn.yaml
 ```

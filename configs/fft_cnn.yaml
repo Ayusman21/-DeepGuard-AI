@@ -1,0 +1,43 @@
+# FFT-domain CNN Configuration Override
+# Portable experiment config; compose with configs/default.yaml (and configs/colab_drive.yaml on Colab).
+
+project:
+  seed: 42
+
+paths:
+  checkpoint_dir: experiments/checkpoints/fft_cnn
+  results_dir: experiments/results/fft_cnn
+  logs_dir: experiments/logs/fft_cnn
+
+data:
+  image_size: 299
+  mean: [0.5, 0.5, 0.5]
+  std: [0.5, 0.5, 0.5]
+  reuse_manifest: true
+  save_manifest: true
+  require_manifest: false
+
+model:
+  architecture: fft_cnn
+  frequency_mode: fft
+  num_classes: 2
+  embedding_dim: 256
+  dropout: 0.4
+  pretrained: false
+
+training:
+  epochs: 6
+  batch_size: 16
+  eval_batch_size: 32
+  grad_accum_steps: 2
+  learning_rate: 0.0002
+  min_lr: 0.000001
+  weight_decay: 0.0005
+  optimizer: adamw
+  scheduler: cosine
+  grad_clip_norm: 1.0
+  label_smoothing: 0.0
+  early_stopping_patience: 2
+  early_stopping_min_delta: 0.001
+  monitor_metric: val_loss
+  monitor_mode: min
