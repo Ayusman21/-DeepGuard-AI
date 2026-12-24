@@ -155,16 +155,17 @@ def unnormalize_rgb_tensor(
 
 @lru_cache(maxsize=64)
 def _cached_dct_matrix(size: int, device_type: str, device_index: int | None) -> torch.Tensor:
-    # Cache fixed orthonormal DCT-II matrices per (size, device) to avoid rebuilding them each batch.
+    # Build outside inference_mode so cached bases remain usable in later autograd/Grad-CAM calls.
     device = torch.device(device_type) if device_index is None else torch.device(device_type, device_index)
-    k = torch.arange(size, dtype=torch.float32, device=device).unsqueeze(1)
-    n = torch.arange(size, dtype=torch.float32, device=device).unsqueeze(0)
+    with torch.inference_mode(False):
+        k = torch.arange(size, dtype=torch.float32, device=device).unsqueeze(1)
+        n = torch.arange(size, dtype=torch.float32, device=device).unsqueeze(0)
 
-    scale = torch.full((size, 1), math.sqrt(2.0 / size), dtype=torch.float32, device=device)
-    scale[0, 0] = math.sqrt(1.0 / size)
+        scale = torch.full((size, 1), math.sqrt(2.0 / size), dtype=torch.float32, device=device)
+        scale[0, 0] = math.sqrt(1.0 / size)
 
-    basis = scale * torch.cos(math.pi * (2.0 * n + 1.0) * k / (2.0 * size))
-    basis.requires_grad_(False)
+        basis = scale * torch.cos(math.pi * (2.0 * n + 1.0) * k / (2.0 * size))
+        basis.requires_grad_(False)
     return basis
 
 

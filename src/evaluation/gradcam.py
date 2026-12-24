@@ -543,7 +543,8 @@ class GradCAMExplainer:
             raise ValueError(f"output_size must contain positive integers, got {(out_h, out_w)}.")
 
         model_device = _resolve_model_device(self.model, inputs.device)
-        was_training = self.model.training
+        # Preserve each nested module's training flag independently (handles mixed train/eval branches).
+        module_states = [(module, module.training) for module in self.model.modules()]
         captured: list[torch.Tensor] = []
 
         def _capture_forward(_module: nn.Module, _mod_inputs: Any, mod_output: Any) -> None:
@@ -640,7 +641,8 @@ class GradCAMExplainer:
                         heatmaps = normalize_cam_map(resized_cam.squeeze(1).detach().cpu())
         finally:
             hook_handle.remove()
-            self.model.train(was_training)
+            for module, orig_training in module_states:
+                module.training = orig_training
 
         return GradCAMResult(
             heatmaps=heatmaps,

@@ -33,6 +33,10 @@ DeepGuard-AI/
 │   ├── evaluation/
 │   │   ├── gradcam.py                # Spatial & frequency Grad-CAM + visualization
 │   │   └── metrics.py                # Accuracy, precision, recall, F1, ROC-AUC, plots
+│   ├── inference/
+│   │   ├── predictor.py              # Checkpoint loader, image inference & Grad-CAM wrapper
+│   │   ├── video.py                  # Frame sampling, face cropping & mean score aggregation
+│   │   └── cli.py                    # Image/video JSON inference CLI
 │   ├── models/
 │   │   ├── __init__.py               # Unified build_model factory
 │   │   ├── frequency_cnn.py          # Lightweight FFT/DCT-II CNN classifier
@@ -128,3 +132,16 @@ python -m src.training.train --config configs/default.yaml --override configs/hy
 - **Attention & Uncertainty Caveats**: When using `fusion_mode="attention"`, `GradCAMResult.attention_weights` optionally exposes `[alpha_spatial, alpha_frequency]` separately from Grad-CAM. Softmax probabilities are uncalibrated model scores, and neither Grad-CAM maps nor attention weights constitute causal explanations or proof of manipulation.
 
 See [04_gradcam_exploration.ipynb](notebooks/04_gradcam_exploration.ipynb) for synthetic spatial and spectral walkthroughs without dataset downloads.
+
+## Image and Video Inference (`src/inference/`)
+
+`DeepfakePredictor` (`src/inference/predictor.py`), `VideoDeepfakePredictor` (`src/inference/video.py`), and `src/inference/cli.py` provide image, batch, and video prediction workflows for all supported architectures (`xception41`, `fft_cnn`, `dct_cnn`, `frequency_cnn`, `hybrid_fusion:concat`, `hybrid_fusion:attention`).
+
+- **Checkpoint Safety & Validation**: Initializes `pretrained=False` during loading, uses `.safetensors` or `torch.load(..., weights_only=True)` by default (`--trust-checkpoint` / `trust_checkpoint=True` required for full training checkpoints containing non-tensor RNG/optimizer objects), validates `state_dict` keys strictly, and never falls back silently to random weights.
+- **Image Modes & Explanations**: Supports `PIL.Image`, RGB NumPy arrays, and file paths processed with deterministic `get_eval_transforms`. Explicit `face_mode="detect_crop"` crops the largest detected face and raises `FaceDetectionError` rather than substituting uncropped frames when detection fails.
+- **Video Aggregation & Limitations**: Uniformly samples up to `max_frames` frames (falling back sequentially when `CAP_PROP_FRAME_COUNT` is unavailable), detects the largest face per frame (no cross-frame identity tracking), skips failed decodes or frames with no face, returns `status="insufficient_data"` below `min_valid_frames`, and computes mean probabilities over valid frames (frame-level aggregation, not a temporal sequence model). Optional Grad-CAM runs only on top-ranked frames (`max_explain_frames`) and saves spatial overlays separately from spectral heatmaps.
+
+```bash
+python -m src.inference.cli --checkpoint path/to/model.safetensors --config configs/hybrid_attention.yaml --image path/to/face.jpg --explain --output-dir outputs/vis
+python -m src.inference.cli --checkpoint path/to/best.pth --trust-checkpoint --video path/to/clip.mp4 --max-frames 30 --explain --output-dir outputs/video_vis
+```
