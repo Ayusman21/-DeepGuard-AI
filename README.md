@@ -100,14 +100,16 @@ features.sum().backward()
 python -m src.training.train --config configs/default.yaml --override configs/fft_cnn.yaml
 ```
 
-## Spatial-Frequency Concatenation Fusion (`src/models/hybrid_fusion.py`)
+## Spatial-Frequency Fusion (`src/models/hybrid_fusion.py`)
 
 `HybridFusionClassifier` combines embeddings from `XceptionDeepfakeClassifier` (spatial branch) and `FrequencyCNNClassifier` (frequency branch) over the same normalized RGB batch `(B, 3, H, W)`.
 
-- **Fusion Head**: Concatenates the spatial embedding `(B, 2048)` and frequency embedding `(B, 256)` into `(B, 2304)`, then applies `Linear(2304, 256) -> ReLU -> Dropout(0.4) -> Linear(256, 2)` returning raw logits `(B, 2)`. Unused standalone classification heads on both sub-branches are replaced with `nn.Identity()`.
-- **Modes & Freezing**: Registered under `architecture="hybrid_fusion"` in `build_model` with `fusion_mode="concat"` and `frequency_mode` in `{"fft", "dct", "both"}`. `set_backbone_trainable` toggles only the spatial backbone while keeping the frequency branch and fusion classifier trainable.
+- **Concatenation (`fusion_mode="concat"`)**: Concatenates the spatial embedding `(B, 2048)` and frequency embedding `(B, 256)` into `(B, 2304)`, then applies `Linear(2304, 256) -> ReLU -> Dropout(0.4) -> Linear(256, 2)` returning raw logits `(B, 2)`. Unused standalone classification heads on both sub-branches are replaced with `nn.Identity()`.
+- **Adaptive Branch Attention (`fusion_mode="attention"`)**: Applies separate `LayerNorm` modules to the spatial and frequency embeddings before a scoring MLP (`Linear(2304, 128) -> ReLU -> Linear(128, 2) -> Softmax(dim=1)`), then scales the original embeddings as `2 * alpha * embedding` prior to concatenation so zero-initializing the final scoring layer yields `[0.5, 0.5]` initial branch weights matching concatenation. Use `forward_with_attention(x)` to inspect `(logits, attention_weights)`; branch attention weights reflect global branch weighting per sample rather than causal explanations or image-region localization.
+- **Modes, Configs & Freezing**: Registered under `architecture="hybrid_fusion"` in `build_model` with `fusion_mode` in `{"concat", "attention"}` and `frequency_mode` in `{"fft", "dct", "both"}` (configured in `configs/hybrid_fusion.yaml` and `configs/hybrid_attention.yaml`). `set_backbone_trainable` toggles only the spatial backbone while keeping the frequency branch, attention layers (when enabled), and fusion classifier trainable.
 - **Explainability Targets**: `get_target_layers()` exposes the spatial Xception target layer for image-space Grad-CAM, while `get_frequency_target_layers()` exposes the final frequency CNN conv layer (whose activation maps align with 2D spectral coordinates rather than pixel coordinates).
 
 ```bash
 python -m src.training.train --config configs/default.yaml --override configs/hybrid_fusion.yaml
+python -m src.training.train --config configs/default.yaml --override configs/hybrid_attention.yaml
 ```

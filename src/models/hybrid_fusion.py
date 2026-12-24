@@ -1,4 +1,4 @@
-"""Spatial-frequency concatenation fusion classifier for DeepGuard-AI."""
+"""Spatial-frequency fusion classifier (concatenation and branch attention) for DeepGuard-AI."""
 
 from __future__ import annotations
 
@@ -10,16 +10,17 @@ from torch import nn
 from src.models.frequency_cnn import FrequencyCNNClassifier
 from src.models.xception import XceptionDeepfakeClassifier
 
-SUPPORTED_FUSION_MODES: tuple[str, ...] = ("concat",)
+SUPPORTED_FUSION_MODES: tuple[str, ...] = ("concat", "attention")
 
 
 class HybridFusionClassifier(nn.Module):
-    """Concatenation fusion model combining spatial Xception and frequency CNN embeddings.
+    """Hybrid classifier fusing spatial Xception and frequency CNN embeddings.
 
-    Both branches consume the same normalized RGB input tensor ``(B, 3, H, W)``:
-    the spatial branch operates directly on the standardized image, while the
-    frequency branch inverts normalization inside ``FrequencyTransform`` before
-    computing FFT/DCT features.
+    Supports feature concatenation (``fusion_mode="concat"``) and lightweight scalar
+    branch attention (``fusion_mode="attention"``). Both branches consume the same
+    normalized RGB input tensor ``(B, 3, H, W)``: the spatial branch operates directly
+    on the standardized image, while the frequency branch inverts normalization inside
+    ``FrequencyTransform`` before computing FFT/DCT features.
     """
 
     def __init__(
@@ -29,6 +30,7 @@ class HybridFusionClassifier(nn.Module):
         frequency_mode: str = "both",
         fusion_mode: str = "concat",
         embedding_dim: int = 256,
+        attention_hidden_dim: int = 128,
         dropout: float = 0.4,
         num_classes: int = 2,
         freeze_backbone: bool = False,
@@ -47,11 +49,14 @@ class HybridFusionClassifier(nn.Module):
             raise ValueError(f"Expected num_classes=2 (Real=0, Fake=1), got {num_classes}.")
         if int(embedding_dim) < 1:
             raise ValueError(f"embedding_dim must be >= 1, got {embedding_dim}.")
+        if int(attention_hidden_dim) < 1:
+            raise ValueError(f"attention_hidden_dim must be >= 1, got {attention_hidden_dim}.")
         if not 0.0 <= float(dropout) < 1.0:
             raise ValueError(f"dropout must be in [0.0, 1.0), got {dropout}.")
 
         self.fusion_mode = normalized_fusion
         self.embedding_dim = int(embedding_dim)
+        self.attention_hidden_dim = int(attention_hidden_dim)
         self.dropout_prob = float(dropout)
         self.num_classes = int(num_classes)
 
@@ -79,6 +84,25 @@ class HybridFusionClassifier(nn.Module):
         self.spatial_embedding_dim = self._infer_spatial_embedding_dim()
         self.frequency_embedding_dim = self._infer_frequency_embedding_dim()
         self.fused_embedding_dim = self.spatial_embedding_dim + self.frequency_embedding_dim
+
+        # Avoid registering attention submodules in concat mode to preserve existing checkpoints.
+        if self.fusion_mode == "attention":
+            self.spatial_attn_norm: nn.LayerNorm | None = nn.LayerNorm(self.spatial_embedding_dim)
+            self.freq_attn_norm: nn.LayerNorm | None = nn.LayerNorm(self.frequency_embedding_dim)
+            attn_output_layer = nn.Linear(self.attention_hidden_dim, 2)
+            # Zero-init final projection so softmax yields [0.5, 0.5] and 2 * alpha == 1 at step 0.
+            nn.init.zeros_(attn_output_layer.weight)
+            nn.init.zeros_(attn_output_layer.bias)
+            self.attention_scorer: nn.Sequential | None = nn.Sequential(
+                nn.Linear(self.fused_embedding_dim, self.attention_hidden_dim),
+                nn.ReLU(inplace=False),
+                attn_output_layer,
+                nn.Softmax(dim=1),
+            )
+        else:
+            self.spatial_attn_norm = None
+            self.freq_attn_norm = None
+            self.attention_scorer = None
 
         self.fusion_classifier = nn.Sequential(
             nn.Linear(self.fused_embedding_dim, self.embedding_dim),
@@ -122,11 +146,65 @@ class HybridFusionClassifier(nn.Module):
         """Return frequency CNN embedding of shape ``(B, frequency_embedding_dim)``."""
         return self.frequency_branch.extract_embedding(x)
 
+    def _compute_attention_weights(
+        self,
+        spatial_emb: torch.Tensor,
+        freq_emb: torch.Tensor,
+    ) -> torch.Tensor:
+        if (
+            self.spatial_attn_norm is None
+            or self.freq_attn_norm is None
+            or self.attention_scorer is None
+        ):
+            raise RuntimeError(
+                "Attention modules are only initialized when fusion_mode='attention'."
+            )
+        norm_spatial = self.spatial_attn_norm(spatial_emb)
+        norm_freq = self.freq_attn_norm(freq_emb)
+        attn_input = torch.cat((norm_spatial, norm_freq), dim=1)
+        return self.attention_scorer(attn_input)
+
+    def _fuse_branch_embeddings(
+        self,
+        spatial_emb: torch.Tensor,
+        freq_emb: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.fusion_mode == "concat":
+            return torch.cat((spatial_emb, freq_emb), dim=1), None
+
+        attention_weights = self._compute_attention_weights(spatial_emb, freq_emb)
+        alpha_spatial = attention_weights[:, 0:1]
+        alpha_frequency = attention_weights[:, 1:2]
+        weighted_spatial = 2.0 * alpha_spatial * spatial_emb
+        weighted_frequency = 2.0 * alpha_frequency * freq_emb
+        fused = torch.cat((weighted_spatial, weighted_frequency), dim=1)
+        return fused, attention_weights
+
     def extract_fused_embedding(self, x: torch.Tensor) -> torch.Tensor:
-        """Concatenate spatial and frequency embeddings along dim=1 -> ``(B, fused_embedding_dim)``."""
+        """Compute fused spatial-frequency embedding of shape ``(B, fused_embedding_dim)``."""
         spatial_emb = self.extract_spatial_embedding(x)
         freq_emb = self.extract_frequency_embedding(x)
-        return torch.cat((spatial_emb, freq_emb), dim=1)
+        fused, _ = self._fuse_branch_embeddings(spatial_emb, freq_emb)
+        return fused
+
+    def forward_with_attention(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(logits, attention_weights)`` in one pass without detaching tensors.
+
+        Only supported when ``fusion_mode='attention'``. Branch attention weights reflect
+        sample-level weighting between spatial and frequency embeddings and do not provide
+        causal explanations or pixel-level localization.
+        """
+        if self.fusion_mode != "attention":
+            raise ValueError(
+                "forward_with_attention() requires fusion_mode='attention', "
+                f"got fusion_mode='{self.fusion_mode}'."
+            )
+        spatial_emb = self.extract_spatial_embedding(x)
+        freq_emb = self.extract_frequency_embedding(x)
+        fused, attention_weights = self._fuse_branch_embeddings(spatial_emb, freq_emb)
+        assert attention_weights is not None
+        logits = self.fusion_classifier(fused)
+        return logits, attention_weights
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Return raw two-class classification logits of shape ``(B, 2)``."""
@@ -134,10 +212,14 @@ class HybridFusionClassifier(nn.Module):
         return self.fusion_classifier(fused)
 
     def set_backbone_trainable(self, trainable: bool) -> None:
-        """Freeze or unfreeze only the spatial backbone; frequency branch and fusion head stay trainable."""
+        """Freeze or unfreeze only the spatial backbone; frequency, attention, and head stay trainable."""
         self.spatial_branch.set_backbone_trainable(trainable)
         for param in self.frequency_branch.parameters():
             param.requires_grad = True
+        for module in (self.spatial_attn_norm, self.freq_attn_norm, self.attention_scorer):
+            if module is not None:
+                for param in module.parameters():
+                    param.requires_grad = True
         for param in self.fusion_classifier.parameters():
             param.requires_grad = True
 
@@ -196,6 +278,7 @@ def build_hybrid_fusion_model(
         frequency_mode=str(model_cfg.get("frequency_mode", "both")),
         fusion_mode=str(model_cfg.get("fusion_mode", "concat")),
         embedding_dim=int(model_cfg.get("embedding_dim", 256)),
+        attention_hidden_dim=int(model_cfg.get("attention_hidden_dim", 128)),
         dropout=float(model_cfg.get("dropout", 0.4)),
         num_classes=int(model_cfg.get("num_classes", 2)),
         freeze_backbone=bool(model_cfg.get("freeze_backbone", False)),

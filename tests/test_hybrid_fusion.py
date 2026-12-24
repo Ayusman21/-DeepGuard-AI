@@ -61,7 +61,7 @@ def test_hybrid_fusion_embeddings_logits_and_modes() -> None:
 
 def test_hybrid_fusion_validation_and_unsupported_modes() -> None:
     with pytest.raises(ValueError, match="Unsupported fusion_mode"):
-        HybridFusionClassifier(pretrained=False, fusion_mode="attention")
+        HybridFusionClassifier(pretrained=False, fusion_mode="bilinear")
     with pytest.raises(ValueError):
         HybridFusionClassifier(pretrained=False, frequency_mode="wavelet")
     with pytest.raises(ValueError):
